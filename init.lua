@@ -14,32 +14,16 @@
 --
 -- rift doesn't pass counts to plugins, so `3J` only joins two lines. Use
 -- `:Join 3` or `:JoinRaw 3` instead.
-local M = {}
+local M = {
+  name = "rift-join",
+  version = "0.2.0",
+  api_level = 1,
+}
 
--- rift.replace_lines takes two undos (it deletes, then inserts), so do the
--- edit inside a quick trip to Insert mode so a single `u` undoes it. That
--- goes for `:Join` too, which runs while rift is still in command mode.
-local function set_lines(s, e, lines)
-  local out = { table.unpack(lines) }
-  local wrap = rift.get_mode() ~= "insert"
-  if wrap then rift.exec_action("mode:insert") end
-  rift.replace_lines(s, e, out)
-  if wrap then rift.exec_action("mode:normal") end
-end
-
--- rift's columns count characters, not bytes.
-local function char_len(s) return utf8.len(s) or #s end
-
--- Maps go through `:lua` because rift updates the cursor and lines that
--- plugins see right before running it. Mapping `editor:run:Join` directly
--- would see the cursor from before the last motion. _rift_commands holds
--- the commands plugins have registered.
-local function map(mode, keys, cmdline)
-  local name, rest = cmdline:match("^(%S+)%s*(.*)$")
-  local args = {}
-  for a in rest:gmatch("%S+") do args[#args + 1] = string.format("%q", a) end
-  rift.map(mode, keys, string.format("editor:run:lua _rift_commands[%q].fn({ %s })",
-    name, table.concat(args, ", ")))
+-- Byte column of the last character of `s` (0 for an empty line).
+local function last_char_col(s)
+  if s == "" then return 0 end
+  return (utf8.offset(s, -1) or #s) - 1
 end
 
 -- Comment leaders for each filetype, taken from Neovim's 'comments'. The
@@ -76,9 +60,10 @@ local LEADERS = {
 -- The buffer's filetype, or else its extension. Files like Makefile and
 -- .gitignore have no extension, so their whole name is used.
 local function filetype()
-  local ft = rift.get_filetype()
+  local info = rift.buf():info()
+  local ft = info.filetype
   if ft then return ft end
-  local path = rift.get_filepath()
+  local path = info.path
   if not path then return nil end
   local name = path:match("[^/\\]+$"):lower()
   return name:match("^.+%.([^.]+)$") or (name:gsub("^%.", ""))
@@ -157,10 +142,11 @@ end
 -- Join `count` lines (at least 2) starting at the cursor line.
 -- `insert_space` is true for J and false for gJ.
 function M.join(count, insert_space)
-  local kind = rift.buf_kind()
+  local buf, win = rift.buf(), rift.win()
+  local kind = buf:info().kind
   if kind ~= "file" and kind ~= "scratch" then return end
-  local row = rift.get_cursor()
-  local all = rift.get_lines(1, -1)
+  local row = win:cursor().row
+  local all = buf:lines()
   local total = #all
   -- rift counts the empty line after the file's last newline. Neovim doesn't.
   if total > 1 and all[total] == "" then total = total - 1 end
@@ -192,22 +178,22 @@ function M.join(count, insert_space)
         space = " "
       end
     end
-    join_col = char_len(result)
+    join_col = #result
     result = result .. space .. curr
   end
 
-  set_lines(row, row + count - 1, { result })
-  rift.set_cursor(row, math.max(0, math.min(join_col, char_len(result) - 1)))
+  buf:set_lines(row, row + count - 1, { result })
+  win:set_cursor({ row = row, col = math.min(join_col, last_char_col(result)) })
 end
 
 function M.setup()
   local function count_of(args) return tonumber(args[1] or "") or 2 end
-  rift.register_command("Join", function(args) M.join(count_of(args), true) end,
-    "Join [count] lines like J (default 2)")
-  rift.register_command("JoinRaw", function(args) M.join(count_of(args), false) end,
-    "Join [count] lines like gJ, keeping whitespace (default 2)")
-  map("n", "J", "Join")
-  map("n", "gJ", "JoinRaw")
+  rift.cmd.register("Join", function(ctx) M.join(count_of(ctx.args), true) end,
+    { desc = "Join [count] lines like J (default 2)" })
+  rift.cmd.register("JoinRaw", function(ctx) M.join(count_of(ctx.args), false) end,
+    { desc = "Join [count] lines like gJ, keeping whitespace (default 2)" })
+  rift.map.set("n", "J", function() M.join(2, true) end, { desc = "Join lines" })
+  rift.map.set("n", "gJ", function() M.join(2, false) end, { desc = "Join lines without touching whitespace" })
 end
 
 M._has_comment = has_comment
